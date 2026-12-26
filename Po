@@ -1396,7 +1396,7 @@ if mobFolder then
 end
 
 -- ============================================
--- STORAGE ESP (funciona direto nas partes chest_*)
+-- STORAGE ESP (partes soltas chest_*)
 -- ============================================
 local storageHighlights = {}
 local storageFolder = Instance.new("Folder")
@@ -1479,7 +1479,7 @@ function Shared.setStorageEsp(enabled)
 end
 
 -- ============================================
--- SPAWNER ESP
+-- SPAWNER ESP (mesma lógica: partes soltas spawner)
 -- ============================================
 local spawnerHighlights = {}
 local spawnerFolder = Instance.new("Folder")
@@ -1494,7 +1494,9 @@ function Shared.removeSpawnerEsp()
 end
 
 local function isSpawnerPart(obj)
-    return obj:IsA("BasePart") and string.find(string.lower(obj.Name), "spawner", 1, true) ~= nil
+    if not obj:IsA("BasePart") then return false end
+    local n = string.lower(obj.Name)
+    return n == "spawner" or n == "trial_spawner" or string.find(n, "spawner", 1, true) ~= nil
 end
 
 local function highlightSpawner(part)
@@ -1654,3 +1656,558 @@ table.insert(Shared.cleanups, function()
 end)
 
 print("OPENCRAFT_3_ESP: LOADED (3/6)")
+-- ============================================
+-- OpenCraft Visuals v35 - 4/6: MOVEMENT
+-- ============================================
+
+local env = getgenv()
+local Shared = env.OpenCraftShared
+assert(Shared, "OPENCRAFT_4: carregue 1_core.lua primeiro")
+
+local player = Shared.player
+local world = Shared.world
+local UserInputService = Shared.UserInputService
+local RunService = Shared.RunService
+local ContextActionService = Shared.ContextActionService
+local connections = Shared.connections
+local BLOCK_SIZE = Shared.BLOCK_SIZE
+local CHUNK_SIZE = Shared.CHUNK_SIZE
+
+local function getRoot()
+    local c = player.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+    local c = player.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+-- ============================================
+-- FREECAM
+-- ============================================
+local FREECAM_ACTION = "__OpenCraftFreecamInput"
+local freecamConnection = nil
+local savedCameraState = nil
+local freecamCFrame = CFrame.new()
+local freecamYaw = 0
+local freecamPitch = 0
+local freecamKeys = {}
+
+local function freecamSink(_, inputState, inputObject)
+    local keyCode = inputObject.KeyCode
+    if inputState == Enum.UserInputState.Begin or inputState == Enum.UserInputState.Change then
+        freecamKeys[keyCode] = true
+    elseif inputState == Enum.UserInputState.End or inputState == Enum.UserInputState.Cancel then
+        freecamKeys[keyCode] = nil
+    end
+    return Enum.ContextActionResult.Sink
+end
+
+function Shared.setFreecam(enabled)
+    enabled = not not enabled
+    if enabled == Shared.freecamEnabled then
+        if Shared.updateFreecamControl then Shared.updateFreecamControl() end
+        return
+    end
+    local camera = workspace.CurrentCamera
+    if enabled then
+        if not camera then return end
+        Shared.freecamEnabled = true
+        savedCameraState = {
+            CameraType = camera.CameraType,
+            CameraSubject = camera.CameraSubject,
+            CFrame = camera.CFrame,
+            Focus = camera.Focus,
+            MouseBehavior = UserInputService.MouseBehavior,
+            MouseIconEnabled = UserInputService.MouseIconEnabled,
+        }
+        freecamCFrame = camera.CFrame
+        freecamPitch, freecamYaw = freecamCFrame:ToOrientation()
+        camera.CameraType = Enum.CameraType.Scriptable
+        freecamKeys = {}
+        ContextActionService:BindActionAtPriority(
+            FREECAM_ACTION, freecamSink, false, 3000,
+            Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D,
+            Enum.KeyCode.Q, Enum.KeyCode.E, Enum.KeyCode.Space,
+            Enum.KeyCode.LeftShift, Enum.KeyCode.RightShift
+        )
+        if Shared.controlGui then Shared.controlGui.Enabled = false end
+        UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+        UserInputService.MouseIconEnabled = false
+
+        freecamConnection = RunService.RenderStepped:Connect(function(dt)
+            if Shared.unloaded or not Shared.freecamEnabled then return end
+            camera = workspace.CurrentCamera
+            if not camera then return end
+            if Shared.controlGui and Shared.controlGui.Enabled then
+                camera.CFrame = freecamCFrame
+                camera.Focus = CFrame.new(freecamCFrame.Position + freecamCFrame.LookVector * 512)
+                return
+            end
+            local mouseDelta = UserInputService:GetMouseDelta()
+            freecamYaw -= mouseDelta.X * 0.0025
+            freecamPitch = math.clamp(freecamPitch - mouseDelta.Y * 0.0025, -1.55, 1.55)
+            local movement = Vector3.zero
+            if freecamKeys[Enum.KeyCode.W] then movement += Vector3.new(0, 0, -1) end
+            if freecamKeys[Enum.KeyCode.S] then movement += Vector3.new(0, 0, 1) end
+            if freecamKeys[Enum.KeyCode.A] then movement += Vector3.new(-1, 0, 0) end
+            if freecamKeys[Enum.KeyCode.D] then movement += Vector3.new(1, 0, 0) end
+            if freecamKeys[Enum.KeyCode.Q] then movement += Vector3.new(0, -1, 0) end
+            if freecamKeys[Enum.KeyCode.E] or freecamKeys[Enum.KeyCode.Space] then movement += Vector3.new(0, 1, 0) end
+            local rotation = CFrame.fromOrientation(freecamPitch, freecamYaw, 0)
+            local speed = 42
+            if freecamKeys[Enum.KeyCode.LeftShift] or freecamKeys[Enum.KeyCode.RightShift] then
+                speed *= 3
+            end
+            local position = freecamCFrame.Position
+            if movement.Magnitude > 0 then
+                position += rotation:VectorToWorldSpace(movement.Unit) * speed * dt
+            end
+            freecamCFrame = CFrame.new(position) * rotation
+            camera.CFrame = freecamCFrame
+            camera.Focus = CFrame.new(position + rotation.LookVector * 512)
+        end)
+        connections[#connections + 1] = freecamConnection
+        print("OPENCRAFT_FREECAM: ON")
+    else
+        Shared.freecamEnabled = false
+        freecamKeys = {}
+        ContextActionService:UnbindAction(FREECAM_ACTION)
+        if freecamConnection then
+            freecamConnection:Disconnect()
+            freecamConnection = nil
+        end
+        if camera and savedCameraState then
+            camera.CameraSubject = savedCameraState.CameraSubject
+            camera.CameraType = savedCameraState.CameraType
+            camera.CFrame = savedCameraState.CFrame
+            camera.Focus = savedCameraState.Focus
+        end
+        if savedCameraState then
+            UserInputService.MouseBehavior = savedCameraState.MouseBehavior
+            UserInputService.MouseIconEnabled = savedCameraState.MouseIconEnabled
+        else
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+            UserInputService.MouseIconEnabled = true
+        end
+        savedCameraState = nil
+        print("OPENCRAFT_FREECAM: OFF")
+    end
+    if Shared.updateFreecamControl then Shared.updateFreecamControl() end
+    Shared.queueSettingsSave()
+end
+
+-- ============================================
+-- SCAFFOLD
+-- ============================================
+local SCAFFOLD_INTERVAL = 0.05
+local SCAFFOLD_RETRY_SEC = 0.4
+local SCAFFOLD_NEIGHBORS = {
+    Vector3.new(0, -1, 0),
+    Vector3.new(1, 0, 0),
+    Vector3.new(-1, 0, 0),
+    Vector3.new(0, 0, 1),
+    Vector3.new(0, 0, -1),
+}
+local scaffoldLastTry = {}
+local scaffoldLastTryCount = 0
+local scaffoldTimer = 0
+local scaffoldHotbar = nil
+local scaffoldHotbarCheckedAt = -math.huge
+
+local function findSlotIn(hotbar, heldId)
+    for slot = 1, 9 do
+        local entry = rawget(hotbar, slot)
+        if type(entry) == "table" and rawget(entry, "id") == heldId then
+            return slot
+        end
+    end
+    return nil
+end
+
+local function getHeldSlot()
+    local heldId = player:GetAttribute("OC_HeldItem")
+    if type(heldId) ~= "number" or heldId <= 0 then return nil end
+    if scaffoldHotbar then
+        local slot = findSlotIn(scaffoldHotbar, heldId)
+        if slot then return slot end
+    end
+    if os.clock() - scaffoldHotbarCheckedAt < 3 or type(getgc) ~= "function" then return nil end
+    scaffoldHotbarCheckedAt = os.clock()
+    for _, obj in ipairs(getgc(true)) do
+        if type(obj) == "table" then
+            local entries = 0
+            for slot = 1, 9 do
+                local entry = rawget(obj, slot)
+                if type(entry) == "table" and type(rawget(entry, "id")) == "number" and rawget(entry, "count") ~= nil then
+                    entries += 1
+                end
+            end
+            if entries >= 3 then
+                local slot = findSlotIn(obj, heldId)
+                if slot then
+                    scaffoldHotbar = obj
+                    return slot
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function isReplaceableId(id)
+    local ok, res = pcall(Shared.BlockRegistry.IsReplaceable, id)
+    return ok and res == true
+end
+
+local function isSupportId(id)
+    if id == 0 or isReplaceableId(id) then return false end
+    local ok, liquid = pcall(Shared.BlockRegistry.IsLiquid, id)
+    return not (ok and liquid)
+end
+
+local function getFeetPosition()
+    local root = getRoot()
+    local humanoid = getHumanoid()
+    if not root or not humanoid then return nil end
+    return root.Position - Vector3.new(0, root.Size.Y / 2 + humanoid.HipHeight, 0), root.AssemblyLinearVelocity
+end
+
+local function tryScaffoldAt(bx, by, bz, slot, feet)
+    local key = bx .. "," .. by .. "," .. bz
+    local now = os.clock()
+    local last = scaffoldLastTry[key]
+    if last and now - last < SCAFFOLD_RETRY_SEC then return false end
+    local id = Shared.getBlockIdAt(bx, by, bz)
+    if id == nil or not isReplaceableId(id) then return false end
+    for _, offset in ipairs(SCAFFOLD_NEIGHBORS) do
+        local sx, sy, sz = bx + offset.X, by + offset.Y, bz + offset.Z
+        local supportId = Shared.getBlockIdAt(sx, sy, sz)
+        if supportId and isSupportId(supportId) then
+            local remote = Shared.getRemotes("PlaceBlock")
+            if not remote then return false end
+            local nx, ny, nz = -offset.X, -offset.Y, -offset.Z
+            if not last then scaffoldLastTryCount += 1 end
+            scaffoldLastTry[key] = now
+            remote:FireServer({
+                slot = slot, vx = sx, vy = sy, vz = sz,
+                nx = nx, ny = ny, nz = nz, px = bx, py = by, pz = bz,
+                hy = ny == 1 and 1 or 0.5, feet = feet,
+            })
+            return true
+        end
+    end
+    return false
+end
+
+local function stepScaffold(dt)
+    scaffoldTimer += dt
+    if scaffoldTimer < SCAFFOLD_INTERVAL then return end
+    scaffoldTimer = 0
+    if scaffoldLastTryCount > 500 then
+        scaffoldLastTry = {}
+        scaffoldLastTryCount = 0
+    end
+    local feet, velocity = getFeetPosition()
+    if not feet then return end
+    local slot = getHeldSlot()
+    if not slot then return end
+    local by = math.floor(feet.Y / BLOCK_SIZE + 0.01) - 1
+    local bx, bz = math.floor(feet.X / BLOCK_SIZE), math.floor(feet.Z / BLOCK_SIZE)
+    tryScaffoldAt(bx, by, bz, slot, feet)
+    local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+    if horizontal.Magnitude > 1 then
+        local ahead = feet + horizontal * 0.15
+        local ax, az = math.floor(ahead.X / BLOCK_SIZE), math.floor(ahead.Z / BLOCK_SIZE)
+        if ax ~= bx or az ~= bz then
+            tryScaffoldAt(ax, by, az, slot, feet)
+        end
+    end
+end
+
+function Shared.setScaffold(enabled)
+    Shared.scaffoldEnabled = not not enabled
+    scaffoldTimer = 0
+    print(Shared.scaffoldEnabled and "OPENCRAFT_SCAFFOLD: ON" or "OPENCRAFT_SCAFFOLD: OFF")
+    if Shared.updateScaffoldControl then Shared.updateScaffoldControl() end
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded or not Shared.scaffoldEnabled then return end
+    stepScaffold(dt)
+end)
+
+-- ============================================
+-- NUKE
+-- ============================================
+local NUKE_INTERVAL = 0.15
+local NUKE_RADIUS = 3
+local nukeTimer = 0
+
+local function nukeArea(cx, cy, cz, radius)
+    local remote = Shared.getRemotes("BreakBlock")
+    if not remote then return end
+    for dx = -radius, radius do
+        for dy = -radius, radius do
+            for dz = -radius, radius do
+                remote:FireServer({
+                    vx = (cx + dx + 0.5) * BLOCK_SIZE,
+                    vy = (cy + dy + 0.5) * BLOCK_SIZE,
+                    vz = (cz + dz + 0.5) * BLOCK_SIZE,
+                    nx = 0, ny = 1, nz = 0,
+                })
+            end
+        end
+    end
+end
+
+function Shared.setNuke(enabled)
+    Shared.nukeEnabled = not not enabled
+    print(Shared.nukeEnabled and "OPENCRAFT_NUKE: ON" or "OPENCRAFT_NUKE: OFF")
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded or not Shared.nukeEnabled then return end
+    nukeTimer += dt
+    if nukeTimer < NUKE_INTERVAL then return end
+    nukeTimer = 0
+    local origin = Shared.getRootPosition()
+    if not origin then return end
+    local bx = math.floor(origin.X / BLOCK_SIZE)
+    local by = math.floor(origin.Y / BLOCK_SIZE) - 1
+    local bz = math.floor(origin.Z / BLOCK_SIZE)
+    nukeArea(bx, by, bz, NUKE_RADIUS)
+end)
+
+-- ============================================
+-- TUNNEL
+-- ============================================
+local TUNNEL_INTERVAL = 0.15
+local tunnelTimer = 0
+
+function Shared.setTunnel(enabled)
+    Shared.tunnelEnabled = not not enabled
+    print(Shared.tunnelEnabled and "OPENCRAFT_TUNNEL: ON" or "OPENCRAFT_TUNNEL: OFF")
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded or not Shared.tunnelEnabled then return end
+    tunnelTimer += dt
+    if tunnelTimer < TUNNEL_INTERVAL then return end
+    tunnelTimer = 0
+    local origin = Shared.getRootPosition()
+    local camera = workspace.CurrentCamera
+    local remote = Shared.getRemotes("BreakBlock")
+    if not origin or not camera or not remote then return end
+    local dir = camera.CFrame.LookVector
+    local flat = Vector3.new(dir.X, 0, dir.Z)
+    if flat.Magnitude < 0.01 then return end
+    flat = flat.Unit
+    local bx = math.floor(origin.X / BLOCK_SIZE)
+    local by = math.floor(origin.Y / BLOCK_SIZE) - 1
+    local bz = math.floor(origin.Z / BLOCK_SIZE)
+    for dist = 1, 25 do
+        local cx = math.floor(bx + flat.X * dist)
+        local cz = math.floor(bz + flat.Z * dist)
+        for dy = 0, 1 do
+            remote:FireServer({
+                vx = (cx + 0.5) * BLOCK_SIZE,
+                vy = (by + dy + 0.5) * BLOCK_SIZE,
+                vz = (cz + 0.5) * BLOCK_SIZE,
+                nx = 0, ny = 1, nz = 0,
+            })
+        end
+    end
+end)
+
+-- ============================================
+-- WALK ON WATER
+-- ============================================
+local waterOriginal = {}
+
+local function isWaterPart(obj)
+    return obj:IsA("BasePart") and string.lower(obj.Name) == "water"
+end
+
+local function setWaterCollide(enabled)
+    if enabled then
+        for _, obj in ipairs(world:GetDescendants()) do
+            if isWaterPart(obj) then
+                if waterOriginal[obj] == nil then
+                    waterOriginal[obj] = obj.CanCollide
+                end
+                obj.CanCollide = true
+            end
+        end
+    else
+        for part, orig in pairs(waterOriginal) do
+            if part and part.Parent then part.CanCollide = orig end
+        end
+        waterOriginal = {}
+    end
+end
+
+function Shared.setWalkOnWater(enabled)
+    Shared.walkOnWaterEnabled = not not enabled
+    setWaterCollide(Shared.walkOnWaterEnabled)
+    print(Shared.walkOnWaterEnabled and "OPENCRAFT_WATER: ON" or "OPENCRAFT_WATER: OFF")
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = world.DescendantAdded:Connect(function(obj)
+    if Shared.unloaded then return end
+    if Shared.walkOnWaterEnabled and isWaterPart(obj) then
+        if waterOriginal[obj] == nil then waterOriginal[obj] = obj.CanCollide end
+        obj.CanCollide = true
+    end
+end)
+
+-- ============================================
+-- FLY
+-- ============================================
+local FLY_SPEED = 50
+local flyVel = nil
+
+function Shared.setFly(enabled)
+    Shared.flyEnabled = not not enabled
+    local root = getRoot()
+    if Shared.flyEnabled then
+        if root then
+            local att = root:FindFirstChild("__FlyAttachment") or Instance.new("Attachment")
+            att.Name = "__FlyAttachment"
+            att.Parent = root
+            local bv = root:FindFirstChild("__FlyVelocity") or Instance.new("LinearVelocity")
+            bv.Name = "__FlyVelocity"
+            bv.Attachment0 = att
+            bv.MaxForce = math.huge
+            bv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+            bv.VectorVelocity = Vector3.zero
+            bv.Parent = root
+            flyVel = bv
+        end
+        print("OPENCRAFT_FLY: ON")
+    else
+        if root then
+            local bv = root:FindFirstChild("__FlyVelocity")
+            if bv then bv:Destroy() end
+        end
+        flyVel = nil
+        print("OPENCRAFT_FLY: OFF")
+    end
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded or not Shared.flyEnabled then return end
+    local root = getRoot()
+    if not root then return end
+    if not flyVel or not flyVel.Parent then
+        Shared.setFly(true)
+        return
+    end
+    local humanoid = getHumanoid()
+    if humanoid then humanoid.PlatformStand = true end
+    local move = humanoid and humanoid.MoveDirection or Vector3.zero
+    local cam = workspace.CurrentCamera
+    local up = 0
+    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then up += 1 end
+    if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then up -= 1 end
+    local dir = Vector3.new(move.X, 0, move.Z)
+    if cam then
+        dir = cam.CFrame:VectorToWorldSpace(Vector3.new(move.X, 0, move.Z))
+    end
+    local vel = Vector3.new(dir.X * FLY_SPEED, up * FLY_SPEED * 0.7, dir.Z * FLY_SPEED)
+    flyVel.VectorVelocity = vel
+end)
+
+-- ============================================
+-- SPEED
+-- ============================================
+function Shared.setSpeed(enabled)
+    Shared.speedEnabled = not not enabled
+    local humanoid = getHumanoid()
+    if humanoid then
+        humanoid.WalkSpeed = Shared.speedEnabled and 50 or 16
+    end
+    print(Shared.speedEnabled and "OPENCRAFT_SPEED: ON" or "OPENCRAFT_SPEED: OFF")
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = player.CharacterAdded:Connect(function()
+    if Shared.speedEnabled then
+        task.wait(0.5)
+        local h = getHumanoid()
+        if h then h.WalkSpeed = 50 end
+    end
+end)
+
+-- ============================================
+-- SPIDER
+-- ============================================
+function Shared.setSpider(enabled)
+    Shared.spiderEnabled = not not enabled
+    print(Shared.spiderEnabled and "OPENCRAFT_SPIDER: ON" or "OPENCRAFT_SPIDER: OFF")
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded or not Shared.spiderEnabled then return end
+    local root = getRoot()
+    local humanoid = getHumanoid()
+    if not root or not humanoid then return end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { player.Character }
+    local dir = humanoid.MoveDirection
+    if dir.Magnitude > 0.1 then
+        local result = workspace:Raycast(root.Position, dir.Unit * 3, params)
+        if result then
+            root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, 30, root.AssemblyLinearVelocity.Z)
+        end
+    end
+end)
+
+-- ============================================
+-- AUTO LIGHT
+-- ============================================
+local autoLightTimer = 0
+local lastTorchPos = nil
+
+function Shared.setAutoLight(enabled)
+    Shared.autoLightEnabled = not not enabled
+    print(Shared.autoLightEnabled and "OPENCRAFT_AUTOLIGHT: ON" or "OPENCRAFT_AUTOLIGHT: OFF")
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded or not Shared.autoLightEnabled then return end
+    autoLightTimer += dt
+    if autoLightTimer < 1 then return end
+    autoLightTimer = 0
+    local origin = Shared.getRootPosition()
+    if not origin then return end
+    local bx = math.floor(origin.X / BLOCK_SIZE)
+    local by = math.floor(origin.Y / BLOCK_SIZE)
+    local bz = math.floor(origin.Z / BLOCK_SIZE)
+    local key = bx .. "," .. by .. "," .. bz
+    if key == lastTorchPos then return end
+    lastTorchPos = key
+    local remote = Shared.getRemotes("PlaceBlock")
+    local slot = getHeldSlot()
+    if not remote or not slot then return end
+    local id = Shared.getBlockIdAt(bx, by - 1, bz)
+    if id == 0 or isReplaceableId(id) then return end
+    remote:FireServer({
+        slot = slot,
+        vx = bx, vy = by, vz = bz,
+        nx = 0, ny = 1, nz = 0,
+        px = bx, py = by - 1, pz = bz,
+        hy = 1, feet = origin,
+    })
+end)
+
+print("OPENCRAFT_4_MOVEMENT: LOADED (4/6)")
