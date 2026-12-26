@@ -1,0 +1,1774 @@
+-- ============================================
+-- OpenCraft Visuals v35 - 1/6: CORE
+-- ============================================
+
+local env = getgenv()
+if env.OpenCraftCleanup then pcall(env.OpenCraftCleanup) end
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local world = workspace:WaitForChild("OpenCraftWorld")
+
+local Shared = {}
+env.OpenCraftShared = Shared
+
+Shared.env = env
+Shared.player = player
+Shared.world = world
+Shared.Players = Players
+Shared.UserInputService = UserInputService
+Shared.Lighting = Lighting
+Shared.RunService = RunService
+Shared.HttpService = HttpService
+Shared.ReplicatedStorage = ReplicatedStorage
+Shared.connections = {}
+Shared.cleanups = {}
+Shared.toggleRegistry = {}
+Shared.toggleUpdaters = {}
+Shared.tabs = {}
+Shared.filterState = {}
+Shared.unloaded = false
+Shared.currentTab = "visuals"
+
+Shared.xrayEnabled = false
+Shared.fullbrightEnabled = false
+Shared.playerEspEnabled = false
+Shared.mobEspEnabled = false
+Shared.tracersEnabled = false
+Shared.storageEspEnabled = false
+Shared.spawnerEspEnabled = false
+Shared.freecamEnabled = false
+Shared.scaffoldEnabled = false
+Shared.nukeEnabled = false
+Shared.tunnelEnabled = false
+Shared.walkOnWaterEnabled = false
+Shared.flyEnabled = false
+Shared.speedEnabled = false
+Shared.spiderEnabled = false
+Shared.autoLightEnabled = false
+Shared.miningEnabled = false
+Shared.killAuraEnabled = false
+Shared.autoMineEnabled = false
+Shared.autoKillEnabled = false
+Shared.autoEatEnabled = false
+Shared.autoTotemEnabled = false
+Shared.autoPlantEnabled = false
+Shared.autoPotionEnabled = false
+Shared.xrayRadius = 150
+
+local SETTINGS_PATH = "OpenCraft/settings.json"
+local savedSettings = {}
+if type(isfile) == "function" and type(readfile) == "function" and isfile(SETTINGS_PATH) then
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(readfile(SETTINGS_PATH)) end)
+    if ok and type(decoded) == "table" then savedSettings = decoded end
+end
+Shared.settings = savedSettings
+
+Shared.BLOCK_SIZE = 4
+Shared.CHUNK_SIZE = 16
+Shared.CHUNK_STUDS = 64
+Shared.VOXELS_PER_LAYER = 256
+Shared.BLOCK_ID_MASK = 1023
+
+local CHUNK_SIZE = Shared.CHUNK_SIZE
+local VOXELS_PER_LAYER = Shared.VOXELS_PER_LAYER
+local BLOCK_ID_MASK = Shared.BLOCK_ID_MASK
+
+local BlockRegistry = require(ReplicatedStorage:WaitForChild("OpenCraftShared"):WaitForChild("BlockRegistry"))
+Shared.BlockRegistry = BlockRegistry
+
+function Shared.getRootPosition()
+    local c = player.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    return r and r.Position or nil
+end
+
+function Shared.oreKey(ore)
+    return string.format("%d,%d,%d",
+        math.floor(ore.position.X + 0.5),
+        math.floor(ore.position.Y + 0.5),
+        math.floor(ore.position.Z + 0.5))
+end
+
+function Shared.getRemotes(name)
+    local r = ReplicatedStorage:FindFirstChild("OpenCraftRemotes")
+    return r and r:FindFirstChild(name)
+end
+
+Shared.chunkMap = nil
+Shared.chunkMapCheckedAt = -math.huge
+Shared.chunkOreCache = {}
+Shared.chunkList = {}
+Shared.XRAY_CHUNK_REFIND_SEC = 5
+
+function Shared.isChunkRecord(v)
+    return type(v) == "table"
+        and type(rawget(v, "buf")) == "buffer"
+        and rawget(v, "meshedInfo") ~= nil
+        and type(rawget(v, "cx")) == "number"
+        and type(rawget(v, "cz")) == "number"
+end
+
+function Shared.findChunkMap()
+    Shared.chunkMapCheckedAt = os.clock()
+    if type(getgc) ~= "function" then return nil end
+    local best, bestCount = nil, 0
+    for _, obj in ipairs(getgc(true)) do
+        if type(obj) == "table" then
+            local count = 0
+            for _, v in pairs(obj) do
+                if Shared.isChunkRecord(v) then count += 1 else break end
+            end
+            if count > bestCount then best, bestCount = obj, count end
+        end
+    end
+    return best
+end
+
+function Shared.getBlockIdAt(bx, by, bz)
+    if by < 0 then return nil end
+    if not Shared.chunkMap and os.clock() - Shared.chunkMapCheckedAt >= Shared.XRAY_CHUNK_REFIND_SEC then
+        Shared.chunkMap = Shared.findChunkMap()
+    end
+    if not Shared.chunkMap then return nil end
+    local cx, cz = bx // CHUNK_SIZE, bz // CHUNK_SIZE
+    for _, rec in pairs(Shared.chunkMap) do
+        if Shared.isChunkRecord(rec) and rawget(rec, "cx") == cx and rawget(rec, "cz") == cz then
+            local buf = rawget(rec, "buf")
+            local idx = (bx - cx * CHUNK_SIZE) + (bz - cz * CHUNK_SIZE) * CHUNK_SIZE + by * VOXELS_PER_LAYER
+            if idx * 2 + 1 >= buffer.len(buf) then return nil end
+            return bit32.band(buffer.readu16(buf, idx * 2), BLOCK_ID_MASK)
+        end
+    end
+    return nil
+end
+
+Shared.oreStyles = {
+    diamond = {label = "Diamond", color = Color3.fromRGB(0, 255, 255)},
+    emerald = {label = "Emerald", color = Color3.fromRGB(60, 220, 110)},
+    gold = {label = "Gold", color = Color3.fromRGB(255, 205, 60)},
+    iron = {label = "Iron", color = Color3.fromRGB(235, 235, 235)},
+    lapis = {label = "Lapis", color = Color3.fromRGB(50, 95, 230)},
+    redstone = {label = "Redstone", color = Color3.fromRGB(230, 45, 45)},
+    copper = {label = "Copper", color = Color3.fromRGB(226, 124, 80)},
+    coal = {label = "Coal", color = Color3.fromRGB(125, 125, 125)},
+    quartz = {label = "Quartz", color = Color3.fromRGB(240, 232, 222)},
+    volcanite = {label = "Ancient Debris", color = Color3.fromRGB(170, 100, 75)},
+    chest = {label = "Chests", color = Color3.fromRGB(214, 160, 72)},
+    spawner = {label = "Spawners", color = Color3.fromRGB(170, 110, 230)},
+    lava = {label = "Lava", color = Color3.fromRGB(230, 92, 38)},
+}
+
+local CHEST_KEYS = {chest = true, trapped_chest = true, barrel = true}
+local oreKindById = {}
+for key, def in pairs(BlockRegistry.ByKey) do
+    local id = type(def) == "table" and rawget(def, "id")
+    if type(key) == "string" and type(id) == "number" then
+        if key == "lava" then oreKindById[id] = "lava"
+        elseif CHEST_KEYS[key] then oreKindById[id] = "chest"
+        elseif key == "spawner" or key == "trial_spawner" then oreKindById[id] = "spawner"
+        elseif key == "ancient_debris" then oreKindById[id] = "volcanite"
+        elseif string.sub(key, -4) == "_ore" then
+            for _, kind in ipairs({"diamond","emerald","gold","iron","lapis","redstone","copper","coal","quartz","volcanite"}) do
+                if string.find(key, kind, 1, true) then oreKindById[id] = kind break end
+            end
+        end
+    end
+end
+Shared.oreKindById = oreKindById
+
+local spawnerMobNames = {}
+do
+    local ok, WorldGen = pcall(require, ReplicatedStorage.OpenCraftShared:FindFirstChild("WorldGen"))
+    if ok and type(WorldGen) == "table" then
+        for _, field in ipairs({"SPAWNER_MOBS","STRUCTURE2_SPAWNER_MOBS","STRUCTURE3_SPAWNER_MOBS"}) do
+            local mobs = rawget(WorldGen, field)
+            if type(mobs) == "table" then
+                for s, m in pairs(mobs) do
+                    if type(s) == "number" and type(m) == "string" then spawnerMobNames[s] = m end
+                end
+            end
+        end
+    end
+end
+
+function Shared.spawnerLabel(blockId, state)
+    local def = BlockRegistry.ByKey.trial_spawner
+    local tid = type(def) == "table" and rawget(def, "id") or nil
+    if blockId == tid then return "Trial Spawner" end
+    local mob = spawnerMobNames[state] or spawnerMobNames[bit32.band(state, 7)]
+    if not mob then return "Spawner" end
+    return "Spawner: " .. string.gsub(string.gsub(mob, "_", " "), "(%a)(%w*)", function(f, r)
+        return string.upper(f) .. r
+    end)
+end
+
+function Shared.saveSettingsNow()
+    if type(writefile) ~= "function" then return end
+    local settings = {
+        xray = Shared.xrayEnabled, fullbright = Shared.fullbrightEnabled,
+        playerEsp = Shared.playerEspEnabled, mobEsp = Shared.mobEspEnabled,
+        tracers = Shared.tracersEnabled, storageEsp = Shared.storageEspEnabled,
+        spawnerEsp = Shared.spawnerEspEnabled,
+        xrayRadius = Shared.xrayRadius,
+        filters = Shared.filterState,
+    }
+    local ok, enc = pcall(function() return HttpService:JSONEncode(settings) end)
+    if ok then pcall(writefile, SETTINGS_PATH, enc) end
+end
+
+function Shared.queueSettingsSave()
+    task.delay(0.3, function()
+        if not Shared.unloaded then Shared.saveSettingsNow() end
+    end)
+end
+
+local controlGui = Instance.new("ScreenGui")
+controlGui.Name = "__OpenCraftGUI"
+controlGui.ResetOnSpawn = false
+controlGui.DisplayOrder = 999999
+controlGui.Parent = gethui() or game:GetService("CoreGui")
+Shared.controlGui = controlGui
+
+local main = Instance.new("Frame")
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.Position = UDim2.new(0.5, 0, 0.5, 0)
+main.Size = UDim2.fromOffset(310, 440)
+main.BackgroundColor3 = Color3.fromRGB(15, 17, 20)
+main.BackgroundTransparency = 0.05
+main.BorderSizePixel = 0
+main.Parent = controlGui
+Shared.main = main
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 6)
+mainCorner.Parent = main
+
+local title = Instance.new("TextLabel")
+title.BackgroundTransparency = 1
+title.Position = UDim2.fromOffset(12, 0)
+title.Size = UDim2.new(1, -12, 0, 36)
+title.Font = Enum.Font.Code
+title.Text = "openlarp"
+title.TextColor3 = Color3.fromRGB(239, 240, 243)
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = main
+
+local drag = Instance.new("Frame")
+drag.Size = UDim2.new(1, 0, 0, 36)
+drag.BackgroundTransparency = 1
+drag.Active = true
+drag.Parent = main
+
+local dragging, dragStart, dragOrigin = false, Vector2.new(), main.Position
+Shared.connections[#Shared.connections + 1] = drag.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = Vector2.new(input.Position.X, input.Position.Y)
+        dragOrigin = main.Position
+    end
+end)
+Shared.connections[#Shared.connections + 1] = UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+        main.Position = UDim2.new(dragOrigin.X.Scale, dragOrigin.X.Offset + d.X, dragOrigin.Y.Scale, dragOrigin.Y.Offset + d.Y)
+    end
+end)
+Shared.connections[#Shared.connections + 1] = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+local tabBar = Instance.new("Frame")
+tabBar.Position = UDim2.fromOffset(8, 36)
+tabBar.Size = UDim2.new(1, -16, 0, 26)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = main
+
+local tabList = Instance.new("UIListLayout")
+tabList.FillDirection = Enum.FillDirection.Horizontal
+tabList.Padding = UDim.new(0, 4)
+tabList.Parent = tabBar
+
+local tabContent = Instance.new("Frame")
+tabContent.Position = UDim2.fromOffset(0, 64)
+tabContent.Size = UDim2.new(1, 0, 1, -64)
+tabContent.BackgroundTransparency = 1
+tabContent.Parent = main
+
+local accent = Color3.fromRGB(238, 241, 245)
+local muted = Color3.fromRGB(141, 147, 158)
+local mutedTrack = Color3.fromRGB(35, 38, 43)
+local mutedThumb = Color3.fromRGB(110, 117, 128)
+
+local function createTab(name)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.fromOffset(48, 24)
+    btn.BackgroundTransparency = 1
+    btn.Font = Enum.Font.Code
+    btn.Text = name
+    btn.TextSize = 10
+    btn.TextColor3 = muted
+    btn.AutoButtonColor = false
+    btn.Parent = tabBar
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 2
+    page.CanvasSize = UDim2.new()
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.Visible = false
+    page.Parent = tabContent
+
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = page
+
+    Shared.tabs[name] = {button = btn, page = page}
+    btn.MouseButton1Click:Connect(function()
+        Shared.currentTab = name
+        for tName, t in pairs(Shared.tabs) do
+            t.page.Visible = (tName == name)
+            t.button.TextColor3 = (tName == name) and accent or muted
+        end
+    end)
+end
+
+createTab("main")
+createTab("visuals")
+createTab("movement")
+createTab("combat")
+createTab("world")
+
+function Shared.addToggle(tabName, text, getState, setter)
+    local tab = Shared.tabs[tabName] or Shared.tabs["main"]
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, 0, 0, 38)
+    row.BackgroundTransparency = 1
+    row.AutoButtonColor = false
+    row.Text = ""
+    row.Parent = tab.page
+
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.fromOffset(12, 0)
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Font = Enum.Font.Code
+    lbl.Text = text
+    lbl.TextColor3 = Color3.fromRGB(218, 220, 225)
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local sw = Instance.new("Frame")
+    sw.AnchorPoint = Vector2.new(1, 0.5)
+    sw.Position = UDim2.new(1, -12, 0.5, 0)
+    sw.Size = UDim2.fromOffset(30, 16)
+    sw.Parent = row
+
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 3)
+    c.Parent = sw
+
+    local th = Instance.new("Frame")
+    th.AnchorPoint = Vector2.new(0, 0.5)
+    th.Size = UDim2.fromOffset(10, 10)
+    th.Parent = sw
+
+    local tc = Instance.new("UICorner")
+    tc.CornerRadius = UDim.new(0, 2)
+    tc.Parent = th
+
+    local function update()
+        local en = getState() == true
+        sw.BackgroundColor3 = en and Color3.fromRGB(58, 63, 71) or mutedTrack
+        th.BackgroundColor3 = en and accent or mutedThumb
+        th.Position = en and UDim2.new(1, -13, 0.5, 0) or UDim2.fromOffset(3, 8)
+    end
+
+    row.MouseButton1Click:Connect(function()
+        setter(not (getState() == true))
+        update()
+    end)
+
+    Shared.toggleRegistry[text] = {getState = getState, setter = setter}
+    update()
+    return update
+end
+
+function Shared.addFilter(tabName, id, label, items)
+    local tab = Shared.tabs[tabName] or Shared.tabs["main"]
+    local page = tab.page
+    Shared.filterState[id] = Shared.filterState[id] or {}
+    local state = Shared.filterState[id]
+
+    local container = Instance.new("Frame")
+    container.Name = "Filter_" .. id
+    container.Size = UDim2.new(1, 0, 0, 26)
+    container.BackgroundTransparency = 1
+    container.Parent = page
+
+    local containerLayout = Instance.new("UIListLayout")
+    containerLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    containerLayout.Parent = container
+
+    local header = Instance.new("TextButton")
+    header.Size = UDim2.new(1, 0, 0, 26)
+    header.BackgroundTransparency = 1
+    header.AutoButtonColor = false
+    header.Text = ""
+    header.LayoutOrder = 1
+    header.Parent = container
+
+    local arrow = Instance.new("TextLabel")
+    arrow.BackgroundTransparency = 1
+    arrow.Position = UDim2.fromOffset(12, 0)
+    arrow.Size = UDim2.fromOffset(16, 26)
+    arrow.Font = Enum.Font.Code
+    arrow.Text = "▸"
+    arrow.TextColor3 = muted
+    arrow.TextSize = 11
+    arrow.Parent = header
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.Position = UDim2.fromOffset(28, 0)
+    titleLbl.Size = UDim2.new(1, -30, 1, 0)
+    titleLbl.Font = Enum.Font.Code
+    titleLbl.Text = label
+    titleLbl.TextColor3 = muted
+    titleLbl.TextSize = 11
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.Parent = header
+
+    local grid = Instance.new("Frame")
+    grid.Name = "Grid"
+    grid.Size = UDim2.new(1, 0, 0, 0)
+    grid.BackgroundTransparency = 1
+    grid.Visible = false
+    grid.LayoutOrder = 2
+    grid.Parent = container
+
+    local gridLayout = Instance.new("UIGridLayout")
+    gridLayout.CellSize = UDim2.new(0.5, -6, 0, 24)
+    gridLayout.CellPadding = UDim2.new(0, 6, 0, 4)
+    gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    gridLayout.Parent = grid
+
+    local expanded = false
+
+    for i, item in ipairs(items) do
+        if state[item.key] == nil then state[item.key] = item.default == true end
+
+        local row = Instance.new("TextButton")
+        row.BackgroundTransparency = 1
+        row.AutoButtonColor = false
+        row.Text = ""
+        row.LayoutOrder = i
+        row.Parent = grid
+
+        local dot = Instance.new("Frame")
+        dot.AnchorPoint = Vector2.new(0, 0.5)
+        dot.Position = UDim2.fromOffset(4, 12)
+        dot.Size = UDim2.fromOffset(10, 10)
+        dot.Parent = row
+        local dc = Instance.new("UICorner")
+        dc.CornerRadius = UDim.new(0, 2)
+        dc.Parent = dot
+
+        local lbl = Instance.new("TextLabel")
+        lbl.BackgroundTransparency = 1
+        lbl.Position = UDim2.fromOffset(20, 0)
+        lbl.Size = UDim2.new(1, -22, 1, 0)
+        lbl.Font = Enum.Font.Code
+        lbl.Text = item.label
+        lbl.TextSize = 10
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.Parent = row
+
+        local function update()
+            local on = state[item.key] == true
+            dot.BackgroundColor3 = on and (item.color or accent) or mutedTrack
+            lbl.TextColor3 = on and Color3.fromRGB(218, 220, 225) or muted
+        end
+
+        row.MouseButton1Click:Connect(function()
+            state[item.key] = not (state[item.key] == true)
+            update()
+            if id == "xray" and Shared.refreshXRay then Shared.refreshXRay() end
+            Shared.queueSettingsSave()
+        end)
+        update()
+    end
+
+    local function resize()
+        if expanded then
+            local rows = math.ceil(#items / 2)
+            grid.Size = UDim2.new(1, 0, 0, rows * 28)
+            container.Size = UDim2.new(1, 0, 0, 26 + rows * 28 + 4)
+        else
+            grid.Size = UDim2.new(1, 0, 0, 0)
+            container.Size = UDim2.new(1, 0, 0, 26)
+        end
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    end
+
+    header.MouseButton1Click:Connect(function()
+        expanded = not expanded
+        grid.Visible = expanded
+        arrow.Text = expanded and "▾" or "▸"
+        titleLbl.TextColor3 = expanded and accent or muted
+        resize()
+    end)
+
+    resize()
+end
+
+-- Setters padrões
+Shared.setXRay = function(v) Shared.xrayEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setFullbright = function(v) Shared.fullbrightEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setPlayerEsp = function(v) Shared.playerEspEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setMobEsp = function(v) Shared.mobEspEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setTracers = function(v) Shared.tracersEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setStorageEsp = function(v) Shared.storageEspEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setSpawnerEsp = function(v) Shared.spawnerEspEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setFreecam = function(v) Shared.freecamEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setScaffold = function(v) Shared.scaffoldEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setNuke = function(v) Shared.nukeEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setTunnel = function(v) Shared.tunnelEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setWalkOnWater = function(v) Shared.walkOnWaterEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setFly = function(v) Shared.flyEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setSpeed = function(v) Shared.speedEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setSpider = function(v) Shared.spiderEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoLight = function(v) Shared.autoLightEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setMining = function(v) Shared.miningEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setKillAura = function(v) Shared.killAuraEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoMine = function(v) Shared.autoMineEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoKill = function(v) Shared.autoKillEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoEat = function(v) Shared.autoEatEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoTotem = function(v) Shared.autoTotemEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoPlant = function(v) Shared.autoPlantEnabled = not not v; Shared.queueSettingsSave() end
+Shared.setAutoPotion = function(v) Shared.autoPotionEnabled = not not v; Shared.queueSettingsSave() end
+
+Shared.updateXRayControl = Shared.addToggle("visuals", "xray", function() return Shared.xrayEnabled end, Shared.setXRay)
+Shared.addFilter("visuals", "xray", "xray · ores", {
+    {key="diamond",label="Diamond",color=Shared.oreStyles.diamond.color,default=true},
+    {key="emerald",label="Emerald",color=Shared.oreStyles.emerald.color,default=true},
+    {key="gold",label="Gold",color=Shared.oreStyles.gold.color,default=true},
+    {key="iron",label="Iron",color=Shared.oreStyles.iron.color,default=true},
+    {key="lapis",label="Lapis",color=Shared.oreStyles.lapis.color,default=true},
+    {key="redstone",label="Redstone",color=Shared.oreStyles.redstone.color,default=true},
+    {key="copper",label="Copper",color=Shared.oreStyles.copper.color,default=true},
+    {key="coal",label="Coal",color=Shared.oreStyles.coal.color,default=true},
+    {key="quartz",label="Quartz",color=Shared.oreStyles.quartz.color,default=true},
+    {key="volcanite",label="Debris",color=Shared.oreStyles.volcanite.color,default=true},
+})
+Shared.updateFullbrightControl = Shared.addToggle("visuals", "fullbright", function() return Shared.fullbrightEnabled end, Shared.setFullbright)
+Shared.updatePlayerEspControl = Shared.addToggle("visuals", "player esp", function() return Shared.playerEspEnabled end, Shared.setPlayerEsp)
+Shared.updateMobEspControl = Shared.addToggle("visuals", "mob esp", function() return Shared.mobEspEnabled end, Shared.setMobEsp)
+Shared.updateTracersControl = Shared.addToggle("visuals", "tracers", function() return Shared.tracersEnabled end, Shared.setTracers)
+Shared.updateStorageEspControl = Shared.addToggle("visuals", "storage esp", function() return Shared.storageEspEnabled end, Shared.setStorageEsp)
+Shared.updateSpawnerEspControl = Shared.addToggle("visuals", "spawner esp", function() return Shared.spawnerEspEnabled end, Shared.setSpawnerEsp)
+
+Shared.updateFreecamControl = Shared.addToggle("movement", "freecam", function() return Shared.freecamEnabled end, Shared.setFreecam)
+Shared.updateScaffoldControl = Shared.addToggle("movement", "scaffold", function() return Shared.scaffoldEnabled end, Shared.setScaffold)
+Shared.addToggle("movement", "nuke", function() return Shared.nukeEnabled end, Shared.setNuke)
+Shared.addToggle("movement", "tunnel", function() return Shared.tunnelEnabled end, Shared.setTunnel)
+Shared.addToggle("movement", "walk on water", function() return Shared.walkOnWaterEnabled end, Shared.setWalkOnWater)
+Shared.addToggle("movement", "fly", function() return Shared.flyEnabled end, Shared.setFly)
+Shared.addToggle("movement", "speed", function() return Shared.speedEnabled end, Shared.setSpeed)
+Shared.addToggle("movement", "spider", function() return Shared.spiderEnabled end, Shared.setSpider)
+Shared.addToggle("movement", "auto light", function() return Shared.autoLightEnabled end, Shared.setAutoLight)
+
+Shared.addToggle("combat", "start mining", function() return Shared.miningEnabled end, Shared.setMining)
+Shared.addToggle("combat", "kill aura", function() return Shared.killAuraEnabled end, Shared.setKillAura)
+Shared.addToggle("combat", "auto mine", function() return Shared.autoMineEnabled end, Shared.setAutoMine)
+Shared.addFilter("combat", "autoMine", "auto mine · ores", {
+    {key="diamond",label="Diamond",color=Shared.oreStyles.diamond.color,default=true},
+    {key="emerald",label="Emerald",color=Shared.oreStyles.emerald.color,default=true},
+    {key="gold",label="Gold",color=Shared.oreStyles.gold.color,default=true},
+    {key="iron",label="Iron",color=Shared.oreStyles.iron.color,default=false},
+    {key="lapis",label="Lapis",color=Shared.oreStyles.lapis.color,default=false},
+    {key="redstone",label="Redstone",color=Shared.oreStyles.redstone.color,default=false},
+    {key="copper",label="Copper",color=Shared.oreStyles.copper.color,default=false},
+    {key="coal",label="Coal",color=Shared.oreStyles.coal.color,default=false},
+    {key="quartz",label="Quartz",color=Shared.oreStyles.quartz.color,default=true},
+    {key="volcanite",label="Debris",color=Shared.oreStyles.volcanite.color,default=true},
+})
+Shared.addToggle("combat", "auto kill mob", function() return Shared.autoKillEnabled end, Shared.setAutoKill)
+Shared.addToggle("combat", "auto eat", function() return Shared.autoEatEnabled end, Shared.setAutoEat)
+Shared.addToggle("combat", "auto totem", function() return Shared.autoTotemEnabled end, Shared.setAutoTotem)
+Shared.addToggle("combat", "auto plant", function() return Shared.autoPlantEnabled end, Shared.setAutoPlant)
+Shared.addToggle("combat", "auto potion", function() return Shared.autoPotionEnabled end, Shared.setAutoPotion)
+
+for tName, t in pairs(Shared.tabs) do
+    t.page.Visible = (tName == "visuals")
+    t.button.TextColor3 = (tName == "visuals") and accent or muted
+end
+
+-- MINI BOTÃO FLUTUANTE
+local miniGui = Instance.new("ScreenGui")
+miniGui.Name = "__OpenCraftMini"
+miniGui.ResetOnSpawn = false
+miniGui.DisplayOrder = 1000000
+miniGui.Parent = gethui() or game:GetService("CoreGui")
+Shared.miniGui = miniGui
+
+local miniBtn = Instance.new("TextButton")
+miniBtn.Size = UDim2.fromOffset(40, 40)
+miniBtn.Position = UDim2.new(1, -50, 0, 160)
+miniBtn.BackgroundColor3 = Color3.fromRGB(15, 17, 20)
+miniBtn.Text = "≡"
+miniBtn.TextColor3 = accent
+miniBtn.Font = Enum.Font.Code
+miniBtn.TextSize = 20
+miniBtn.Active = true
+miniBtn.Draggable = true
+miniBtn.Parent = miniGui
+
+local mc = Instance.new("UICorner")
+mc.CornerRadius = UDim.new(0, 20)
+mc.Parent = miniBtn
+
+local ms = Instance.new("UIStroke")
+ms.Color = Color3.fromRGB(58, 63, 71)
+ms.Thickness = 1
+ms.Parent = miniBtn
+
+miniBtn.MouseButton1Click:Connect(function()
+    controlGui.Enabled = not controlGui.Enabled
+end)
+
+env.OpenCraftCleanup = function()
+    if Shared.unloaded then return end
+    Shared.unloaded = true
+    for _, cl in ipairs(Shared.cleanups) do pcall(cl) end
+    for _, cn in ipairs(Shared.connections) do pcall(function() cn:Disconnect() end) end
+    if controlGui then pcall(function() controlGui:Destroy() end) end
+    if miniGui then pcall(function() miniGui:Destroy() end) end
+    env.OpenCraftShared = nil
+    env.OpenCraftCleanup = nil
+    print("OPENCRAFT_CORE: UNLOADED")
+end
+env.OpenCraftVisualsCleanup = env.OpenCraftCleanup
+
+print("OPENCRAFT_CORE: LOADED (1/6)")
+-- ============================================
+-- OpenCraft Visuals v35 - 2/6: X-RAY + FULLBRIGHT
+-- ============================================
+
+local env = getgenv()
+local Shared = env.OpenCraftShared
+assert(Shared, "OPENCRAFT_2: carregue 1_core.lua primeiro")
+
+local player = Shared.player
+local world = Shared.world
+local Lighting = Shared.Lighting
+local RunService = Shared.RunService
+local connections = Shared.connections
+
+local BLOCK_SIZE = Shared.BLOCK_SIZE
+local CHUNK_SIZE = Shared.CHUNK_SIZE
+local CHUNK_STUDS = Shared.CHUNK_STUDS
+local VOXELS_PER_LAYER = Shared.VOXELS_PER_LAYER
+local BLOCK_ID_MASK = Shared.BLOCK_ID_MASK
+local oreStyles = Shared.oreStyles
+local oreKindById = Shared.oreKindById
+
+local XRAY_MAX_DRAWN = 300
+local XRAY_SCAN_BUDGET = 0.004
+local CHAMS_PER_FRAME = 24
+local XRAY_RADIUS_MIN = 10
+local XRAY_RADIUS_MAX = 5000
+
+local xrayRadius = math.clamp(Shared.xrayRadius or 150, XRAY_RADIUS_MIN, XRAY_RADIUS_MAX)
+Shared.xrayRadius = xrayRadius
+
+local xrayFolder = Instance.new("Folder")
+xrayFolder.Name = "__OpenCraftOreChams"
+xrayFolder.Parent = workspace
+Shared.xrayFolder = xrayFolder
+
+local xrayAnchor = Instance.new("Part")
+xrayAnchor.Name = "Anchor"
+xrayAnchor.Anchored = true
+xrayAnchor.CanCollide = false
+xrayAnchor.CanQuery = false
+xrayAnchor.CanTouch = false
+xrayAnchor.Transparency = 1
+xrayAnchor.Size = Vector3.one
+xrayAnchor.CFrame = CFrame.identity
+xrayAnchor.Parent = xrayFolder
+Shared.xrayAnchor = xrayAnchor
+
+local xrayVisuals = {}
+Shared.xrayVisuals = xrayVisuals
+local drawQueue = {}
+local drawQueueHead = 1
+local xrayDirty = false
+local scanThread = nil
+local scanDeadline = 0
+
+-- ============================================
+-- X-RAY
+-- ============================================
+local function isChunkStale(record)
+    local cache = Shared.chunkOreCache[record]
+    return not cache or cache.rev ~= rawget(record, "rev") or cache.buf ~= rawget(record, "buf")
+end
+
+local function scanChunk(record)
+    local buf = rawget(record, "buf")
+    local rev = rawget(record, "rev")
+    local baseX = rawget(record, "cx") * CHUNK_SIZE
+    local baseZ = rawget(record, "cz") * CHUNK_SIZE
+    local ores = {}
+    local voxelCount = buffer.len(buf) // 2
+    for index = 0, voxelCount - 1 do
+        local value = buffer.readu16(buf, index * 2)
+        local blockId = bit32.band(value, BLOCK_ID_MASK)
+        local kind = oreKindById[blockId]
+        if kind then
+            local x = baseX + index % CHUNK_SIZE
+            local z = baseZ + (index // CHUNK_SIZE) % CHUNK_SIZE
+            local y = index // VOXELS_PER_LAYER
+            local entry = {
+                kind = kind,
+                position = Vector3.new((x + 0.5) * BLOCK_SIZE, (y + 0.5) * BLOCK_SIZE, (z + 0.5) * BLOCK_SIZE),
+            }
+            ores[#ores + 1] = entry
+        end
+        if index % 2048 == 2047 and os.clock() > scanDeadline then coroutine.yield() end
+    end
+    Shared.chunkOreCache[record] = {rev = rev, buf = buf, ores = ores}
+    xrayDirty = true
+end
+
+local function stepChunkScan()
+    scanDeadline = os.clock() + XRAY_SCAN_BUDGET
+    while os.clock() < scanDeadline do
+        if not scanThread then
+            local target = nil
+            for _, item in ipairs(Shared.chunkList) do
+                if item.distance > xrayRadius then break end
+                if item.record == rawget(Shared.chunkMap or {}, item.key) and isChunkStale(item.record) then
+                    target = item.record
+                    break
+                end
+            end
+            if not target then return end
+            scanThread = coroutine.create(scanChunk)
+            local ok, err = coroutine.resume(scanThread, target)
+            if not ok then
+                warn("OPENCRAFT_XRAY_SCAN: " .. tostring(err))
+                Shared.chunkOreCache[target] = {rev = rawget(target, "rev"), buf = rawget(target, "buf"), ores = {}}
+            end
+        else
+            local ok, err = coroutine.resume(scanThread)
+            if not ok then warn("OPENCRAFT_XRAY_SCAN: " .. tostring(err)) end
+        end
+        if scanThread and coroutine.status(scanThread) == "dead" then scanThread = nil end
+    end
+end
+
+local function removeOreCham(ore)
+    local visual = xrayVisuals[ore]
+    if visual then
+        if visual.holder then visual.holder:Destroy() end
+        if visual.attachment then visual.attachment:Destroy() end
+        xrayVisuals[ore] = nil
+    end
+end
+
+local function createOreCham(ore)
+    if not Shared.xrayEnabled or xrayVisuals[ore] then return end
+    local style = oreStyles[ore.kind]
+    if not style then return end
+
+    local holder = Instance.new("Folder")
+    holder.Name = ore.kind .. "_ore_cham"
+    holder.Parent = xrayFolder
+
+    local cham = Instance.new("BoxHandleAdornment")
+    cham.Name = "Cham"
+    cham.Adornee = xrayAnchor
+    cham.CFrame = CFrame.new(ore.position)
+    cham.AlwaysOnTop = true
+    cham.ZIndex = 10
+    cham.Size = Vector3.new(BLOCK_SIZE + 0.12, BLOCK_SIZE + 0.12, BLOCK_SIZE + 0.12)
+    cham.Color3 = style.color
+    cham.Transparency = 0.28
+    cham.Parent = holder
+
+    local attachment = Instance.new("Attachment")
+    attachment.Name = "OreLabelPoint"
+    attachment.Position = ore.position + Vector3.new(0, BLOCK_SIZE / 2 + 0.8, 0)
+    attachment.Parent = xrayAnchor
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "OreLabel"
+    billboard.Adornee = attachment
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.MaxDistance = xrayRadius
+    billboard.Size = UDim2.fromOffset(110, 26)
+    billboard.Parent = holder
+
+    local label = Instance.new("TextLabel")
+    label.Name = "Label"
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.Code
+    label.Text = style.label
+    label.TextColor3 = Color3.fromRGB(245, 247, 250)
+    label.TextScaled = true
+    label.TextStrokeTransparency = 1
+    label.Parent = billboard
+
+    local outline = Instance.new("UIStroke")
+    outline.Color = Color3.new(0, 0, 0)
+    outline.Thickness = 2
+    outline.Parent = label
+
+    xrayVisuals[ore] = {holder = holder, attachment = attachment}
+end
+
+local function processDrawQueue()
+    local created = 0
+    while created < CHAMS_PER_FRAME and drawQueueHead <= #drawQueue do
+        local ore = drawQueue[drawQueueHead]
+        drawQueue[drawQueueHead] = nil
+        drawQueueHead += 1
+        createOreCham(ore)
+        created += 1
+    end
+    if drawQueueHead > #drawQueue then
+        drawQueue = {}
+        drawQueueHead = 1
+    end
+end
+
+local function clearXRay()
+    for ore in pairs(xrayVisuals) do removeOreCham(ore) end
+    drawQueue = {}
+    drawQueueHead = 1
+end
+Shared.clearXRay = clearXRay
+Shared.removeOreCham = removeOreCham
+
+local function byDistance(a, b) return a.distance < b.distance end
+
+local function isOreVisible(kind)
+    local filter = Shared.filterState.xray
+    if filter then
+        return filter[kind] == true
+    end
+    return kind ~= "lava" and kind ~= "chest" and kind ~= "spawner"
+end
+
+local function refreshXRay()
+    if not Shared.xrayEnabled then return 0 end
+    xrayDirty = false
+
+    local rootPosition = Shared.getRootPosition()
+    if (not Shared.chunkMap or not rootPosition) and os.clock() - Shared.chunkMapCheckedAt >= Shared.XRAY_CHUNK_REFIND_SEC then
+        Shared.chunkMap = Shared.findChunkMap()
+    end
+
+    local origin = rootPosition
+    if not Shared.chunkMap or not origin then return 0 end
+
+    local live = {}
+    local list = {}
+    for key, record in pairs(Shared.chunkMap) do
+        if Shared.isChunkRecord(record) then
+            live[record] = true
+            local minX = rawget(record, "cx") * CHUNK_STUDS
+            local minZ = rawget(record, "cz") * CHUNK_STUDS
+            local dx = math.max(minX - origin.X, 0, origin.X - (minX + CHUNK_STUDS))
+            local dz = math.max(minZ - origin.Z, 0, origin.Z - (minZ + CHUNK_STUDS))
+            list[#list + 1] = {key = key, record = record, distance = math.sqrt(dx * dx + dz * dz)}
+        end
+    end
+    for record in pairs(Shared.chunkOreCache) do
+        if not live[record] then Shared.chunkOreCache[record] = nil end
+    end
+    table.sort(list, byDistance)
+    Shared.chunkList = list
+
+    local pool = {list = {}, cap = XRAY_MAX_DRAWN, cutoff = math.huge}
+    for _, item in ipairs(list) do
+        if item.distance > xrayRadius then break end
+        local cache = Shared.chunkOreCache[item.record]
+        if cache then
+            for _, ore in ipairs(cache.ores) do
+                if isOreVisible(ore.kind) then
+                    local distance = (ore.position - origin).Magnitude
+                    if distance <= xrayRadius and distance < pool.cutoff then
+                        pool.list[#pool.list + 1] = {ore = ore, distance = distance}
+                    end
+                end
+            end
+            if #pool.list > pool.cap then
+                table.sort(pool.list, byDistance)
+                for index = #pool.list, pool.cap + 1, -1 do pool.list[index] = nil end
+                pool.cutoff = pool.list[pool.cap].distance
+            end
+        end
+    end
+
+    local candidates = pool.list
+    table.sort(candidates, byDistance)
+
+    local wanted = {}
+    for _, c in ipairs(candidates) do wanted[c.ore] = true end
+    for ore in pairs(xrayVisuals) do
+        if not wanted[ore] then removeOreCham(ore) end
+    end
+
+    drawQueue = {}
+    drawQueueHead = 1
+    for _, c in ipairs(candidates) do
+        if not xrayVisuals[c.ore] then drawQueue[#drawQueue + 1] = c.ore end
+    end
+
+    Shared.lastCandidates = candidates
+    return #candidates
+end
+Shared.refreshXRay = refreshXRay
+
+function Shared.setXRay(enabled)
+    Shared.xrayEnabled = not not enabled
+    if Shared.xrayEnabled then
+        refreshXRay()
+        print("OPENCRAFT_XRAY: ON")
+    else
+        clearXRay()
+        print("OPENCRAFT_XRAY: OFF")
+    end
+    if Shared.updateXRayControl then Shared.updateXRayControl() end
+    Shared.queueSettingsSave()
+end
+
+-- ============================================
+-- FULLBRIGHT
+-- ============================================
+local textureOriginal = {}
+local savedLighting = nil
+local caveLight = nil
+local exposureEffect = nil
+local darknessGuiWasEnabled = nil
+
+local function isBlockTexture(instance)
+    return instance:IsA("Texture") or instance:IsA("Decal")
+end
+
+local function brightenTexture(instance)
+    if not Shared.fullbrightEnabled or not isBlockTexture(instance) then return end
+    if not instance:IsDescendantOf(world) then return end
+    local original = textureOriginal[instance]
+    if original == nil then
+        original = instance.Color3
+        textureOriginal[instance] = original
+    end
+    local h, s, v = Color3.toHSV(original)
+    instance.Color3 = Color3.fromHSV(h, s, math.max(v, 0.72))
+end
+
+local function brightenAllTextures()
+    for _, inst in ipairs(world:GetDescendants()) do
+        if isBlockTexture(inst) then brightenTexture(inst) end
+    end
+end
+
+local function restoreTextures()
+    for inst, original in pairs(textureOriginal) do
+        if inst and inst.Parent then inst.Color3 = original end
+        textureOriginal[inst] = nil
+    end
+end
+
+local function captureLighting()
+    return {
+        Brightness = Lighting.Brightness,
+        ClockTime = Lighting.ClockTime,
+        Ambient = Lighting.Ambient,
+        OutdoorAmbient = Lighting.OutdoorAmbient,
+        GlobalShadows = Lighting.GlobalShadows,
+        ExposureCompensation = Lighting.ExposureCompensation,
+        FogEnd = Lighting.FogEnd,
+    }
+end
+
+local function applyRobloxLighting()
+    Lighting.Brightness = 2
+    Lighting.ClockTime = 14
+    Lighting.Ambient = Color3.new(0.55, 0.55, 0.55)
+    Lighting.OutdoorAmbient = Color3.new(0.55, 0.55, 0.55)
+    Lighting.GlobalShadows = false
+    Lighting.ExposureCompensation = 0
+    Lighting.FogEnd = 1000000
+end
+
+local function restoreLighting()
+    if not savedLighting then return end
+    for prop, value in pairs(savedLighting) do Lighting[prop] = value end
+    savedLighting = nil
+end
+
+local function ensureCaveLight()
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    if not caveLight or not caveLight.Parent then
+        caveLight = Instance.new("PointLight")
+        caveLight.Name = "__OpenCraftFullbrightLight"
+        caveLight.Brightness = 2
+        caveLight.Range = 40
+        caveLight.Shadows = false
+        caveLight.Parent = root
+    end
+end
+
+local function ensureExposureEffect()
+    if not exposureEffect or not exposureEffect.Parent then
+        exposureEffect = Instance.new("ColorCorrectionEffect")
+        exposureEffect.Name = "__OpenCraftFullbrightExposure"
+        exposureEffect.Brightness = 0.02
+        exposureEffect.Parent = Lighting
+    end
+    exposureEffect.Enabled = true
+end
+
+local function disableDarknessGui()
+    local pg = player:FindFirstChildOfClass("PlayerGui")
+    local dg = pg and pg:FindFirstChild("OpenCraftDarkness")
+    if dg then
+        if darknessGuiWasEnabled == nil then darknessGuiWasEnabled = dg.Enabled end
+        dg.Enabled = false
+    end
+end
+
+local function restoreDarknessGui()
+    local pg = player:FindFirstChildOfClass("PlayerGui")
+    local dg = pg and pg:FindFirstChild("OpenCraftDarkness")
+    if dg and darknessGuiWasEnabled ~= nil then dg.Enabled = darknessGuiWasEnabled end
+    darknessGuiWasEnabled = nil
+end
+
+function Shared.setFullbright(enabled)
+    Shared.fullbrightEnabled = not not enabled
+    if Shared.fullbrightEnabled then
+        savedLighting = captureLighting()
+        applyRobloxLighting()
+        ensureCaveLight()
+        ensureExposureEffect()
+        disableDarknessGui()
+        brightenAllTextures()
+        print("OPENCRAFT_FULLBRIGHT: ON")
+    else
+        restoreTextures()
+        restoreLighting()
+        restoreDarknessGui()
+        if caveLight then caveLight:Destroy() caveLight = nil end
+        if exposureEffect then exposureEffect:Destroy() exposureEffect = nil end
+        print("OPENCRAFT_FULLBRIGHT: OFF")
+    end
+    if Shared.updateFullbrightControl then Shared.updateFullbrightControl() end
+    Shared.queueSettingsSave()
+end
+
+-- ============================================
+-- LOOPS
+-- ============================================
+local xrayTimer = 0
+local fullbrightTimer = 0
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded then return end
+
+    if Shared.xrayEnabled then
+        stepChunkScan()
+        processDrawQueue()
+        xrayTimer += dt
+        if xrayTimer >= 0.75 or (xrayDirty and xrayTimer >= 0.25) then
+            xrayTimer = 0
+            refreshXRay()
+        end
+    end
+
+    if Shared.fullbrightEnabled then
+        fullbrightTimer += dt
+        if fullbrightTimer >= 0.5 then
+            fullbrightTimer = 0
+            applyRobloxLighting()
+            ensureCaveLight()
+            ensureExposureEffect()
+            disableDarknessGui()
+        end
+    end
+end)
+
+table.insert(Shared.cleanups, function()
+    if xrayFolder then pcall(function() xrayFolder:Destroy() end) end
+    restoreTextures()
+    restoreLighting()
+    restoreDarknessGui()
+    if caveLight then pcall(function() caveLight:Destroy() end) end
+    if exposureEffect then pcall(function() exposureEffect:Destroy() end) end
+end)
+
+print("OPENCRAFT_2_VISUALS: LOADED (2/6)")
+-- ============================================
+-- OpenCraft Visuals v35 - 3/6: ESPs + TRACERS + STORAGE + SPAWNER
+-- ============================================
+
+local env = getgenv()
+local Shared = env.OpenCraftShared
+assert(Shared, "OPENCRAFT_3: carregue 1_core.lua e 2_visuals.lua primeiro")
+
+local player = Shared.player
+local world = Shared.world
+local Players = Shared.Players
+local RunService = Shared.RunService
+local connections = Shared.connections
+local oreStyles = Shared.oreStyles
+
+-- ============================================
+-- PLAYER ESP
+-- ============================================
+local playerEspVisuals = {}
+local playerEspFolder = Instance.new("Folder")
+playerEspFolder.Name = "__OpenCraftPlayerESP"
+playerEspFolder.Parent = workspace
+
+local function removePlayerEsp(target)
+    local visual = playerEspVisuals[target]
+    if visual then
+        if visual.holder then visual.holder:Destroy() end
+        playerEspVisuals[target] = nil
+    end
+end
+
+local function createPlayerEsp(target, character)
+    if not Shared.playerEspEnabled or target == player or not target.Parent or character ~= target.Character then
+        return
+    end
+    removePlayerEsp(target)
+    local root = character:FindFirstChild("HumanoidRootPart") or character:FindFirstChildWhichIsA("BasePart", true)
+    local holder = Instance.new("Folder")
+    holder.Name = tostring(target.UserId)
+    holder.Parent = playerEspFolder
+
+    local proxy = nil
+    if not root then
+        proxy = Instance.new("Part")
+        proxy.Name = "StreamedPlayerPosition"
+        proxy.Anchored = true
+        proxy.CanCollide = false
+        proxy.CanQuery = false
+        proxy.CanTouch = false
+        proxy.Transparency = 1
+        proxy.Size = Vector3.one
+        proxy.CFrame = character:GetPivot()
+        proxy.Parent = holder
+        root = proxy
+    end
+
+    local head = character:FindFirstChild("Head") or root
+
+    local highlight = Instance.new("Highlight")
+    highlight.Adornee = character
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.FillColor = Color3.fromRGB(209, 105, 105)
+    highlight.FillTransparency = 0.72
+    highlight.OutlineColor = Color3.fromRGB(245, 247, 250)
+    highlight.OutlineTransparency = 0
+    highlight.Parent = holder
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Adornee = head
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.MaxDistance = 1000000
+    billboard.Size = UDim2.fromOffset(240, 28)
+    billboard.StudsOffsetWorldSpace = Vector3.new(0, 2.8, 0)
+    billboard.Parent = holder
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.Code
+    label.TextColor3 = Color3.fromRGB(245, 247, 250)
+    label.TextSize = 16
+    label.TextStrokeTransparency = 1
+    label.Parent = billboard
+
+    local outline = Instance.new("UIStroke")
+    outline.Color = Color3.new(0, 0, 0)
+    outline.Thickness = 2
+    outline.Parent = label
+
+    playerEspVisuals[target] = {
+        holder = holder,
+        root = root,
+        label = label,
+        billboard = billboard,
+        proxy = proxy,
+        character = character,
+        lastStreamRequest = 0,
+    }
+end
+
+local function queuePlayerEsp(target, character)
+    task.defer(function()
+        if not Shared.unloaded and Shared.playerEspEnabled and target.Character == character then
+            createPlayerEsp(target, character)
+        end
+    end)
+end
+
+local function trackPlayer(target)
+    if target == player then return end
+    connections[#connections + 1] = target.CharacterAdded:Connect(function(character)
+        queuePlayerEsp(target, character)
+    end)
+    if target.Character then queuePlayerEsp(target, target.Character) end
+end
+
+function Shared.setPlayerEsp(enabled)
+    Shared.playerEspEnabled = not not enabled
+    if Shared.playerEspEnabled then
+        for _, target in ipairs(Players:GetPlayers()) do
+            if target ~= player and target.Character then
+                queuePlayerEsp(target, target.Character)
+            end
+        end
+        print("OPENCRAFT_PLAYER_ESP: ON")
+    else
+        for target in pairs(playerEspVisuals) do removePlayerEsp(target) end
+        print("OPENCRAFT_PLAYER_ESP: OFF")
+    end
+    if Shared.updatePlayerEspControl then Shared.updatePlayerEspControl() end
+    Shared.queueSettingsSave()
+end
+
+connections[#connections + 1] = Players.PlayerAdded:Connect(trackPlayer)
+connections[#connections + 1] = Players.PlayerRemoving:Connect(removePlayerEsp)
+for _, target in ipairs(Players:GetPlayers()) do trackPlayer(target) end
+
+-- ============================================
+-- MOB ESP
+-- ============================================
+local mobEspVisuals = {}
+local mobEspFolder = Instance.new("Folder")
+mobEspFolder.Name = "__OpenCraftMobESP"
+mobEspFolder.Parent = workspace
+local mobFolder = workspace:FindFirstChild("OpenCraftMobsClient")
+
+local HOSTILE_MOBS = {
+    zombie = true, zombie_villager = true, husk = true, drowned = true,
+    skeleton = true, stray = true, bogged = true, wither_skeleton = true,
+    spider = true, cave_spider = true, boomling = true, creeper = true,
+    pillager = true, vindicator = true, evoker = true, ravager = true, vex = true, witch = true,
+    voidwalker = true, enderman = true, endermite = true, silverfish = true,
+    slime = true, magma_cube = true, blaze = true, ghast = true, phantom = true,
+    guardian = true, elder_guardian = true, shulker = true, warden = true, breeze = true,
+    piglin_brute = true, zoglin = true, hoglin = true, cinder_wraith = true, emberwisp = true, parched = true,
+}
+local HOSTILE_MOB_COLOR = Color3.fromRGB(209, 105, 105)
+local PASSIVE_MOB_COLOR = Color3.fromRGB(193, 196, 203)
+local MOB_ESP_LABEL_DISTANCE = 1000
+
+local function prettyMobName(kind)
+    return (string.gsub(string.gsub(kind, "_", " "), "(%a)(%w*)", function(first, rest)
+        return string.upper(first) .. rest
+    end))
+end
+
+local function removeMobEsp(mob)
+    local visual = mobEspVisuals[mob]
+    if visual then
+        if visual.holder then visual.holder:Destroy() end
+        mobEspVisuals[mob] = nil
+    end
+end
+
+local function createMobEsp(mob)
+    if not Shared.mobEspEnabled or mobEspVisuals[mob] or not mob:IsA("Model") or not mob.Parent then return end
+    local kind = mob:GetAttribute("Kind")
+    if type(kind) ~= "string" then return end
+    local anchorPart = mob:FindFirstChild("Head") or mob:FindFirstChild("head") or mob:FindFirstChild("Body") or mob:FindFirstChildWhichIsA("BasePart")
+    if not anchorPart then return end
+
+    local hostile = HOSTILE_MOBS[kind] == true
+    local color = hostile and HOSTILE_MOB_COLOR or PASSIVE_MOB_COLOR
+    local holder = Instance.new("Folder")
+    holder.Name = mob.Name
+    holder.Parent = mobEspFolder
+
+    for _, part in ipairs(mob:GetDescendants()) do
+        if part:IsA("BasePart") and part.Transparency < 1 then
+            local cham = Instance.new("BoxHandleAdornment")
+            cham.Adornee = part
+            cham.Size = part.Size
+            cham.AlwaysOnTop = true
+            cham.ZIndex = 5
+            cham.Color3 = color
+            cham.Transparency = 0.45
+            cham.Parent = holder
+        end
+    end
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Adornee = anchorPart
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.MaxDistance = MOB_ESP_LABEL_DISTANCE
+    billboard.Size = UDim2.fromOffset(200, 22)
+    billboard.StudsOffsetWorldSpace = Vector3.new(0, 2.5, 0)
+    billboard.Parent = holder
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.Code
+    label.TextColor3 = hostile and Color3.fromRGB(240, 170, 170) or Color3.fromRGB(245, 247, 250)
+    label.TextSize = 14
+    label.TextStrokeTransparency = 1
+    label.Parent = billboard
+
+    local outline = Instance.new("UIStroke")
+    outline.Color = Color3.new(0, 0, 0)
+    outline.Thickness = 2
+    outline.Parent = label
+
+    local name = prettyMobName(kind)
+    if mob:GetAttribute("PetOwner") ~= nil then name ..= " (pet)" end
+    mobEspVisuals[mob] = {holder = holder, label = label, part = anchorPart, name = name}
+end
+
+local function updateMobEsp()
+    local origin = Shared.getRootPosition()
+    for mob, visual in pairs(mobEspVisuals) do
+        if not mob.Parent or not visual.part.Parent then
+            removeMobEsp(mob)
+        elseif origin then
+            visual.label.Text = string.format("%s | %.0f studs", visual.name, (visual.part.Position - origin).Magnitude)
+        end
+    end
+end
+
+function Shared.setMobEsp(enabled)
+    Shared.mobEspEnabled = not not enabled
+    if Shared.mobEspEnabled then
+        mobFolder = mobFolder and mobFolder.Parent and mobFolder or workspace:FindFirstChild("OpenCraftMobsClient")
+        if mobFolder then
+            for _, mob in ipairs(mobFolder:GetChildren()) do createMobEsp(mob) end
+        end
+        updateMobEsp()
+        print("OPENCRAFT_MOB_ESP: ON")
+    else
+        for mob in pairs(mobEspVisuals) do removeMobEsp(mob) end
+        print("OPENCRAFT_MOB_ESP: OFF")
+    end
+    if Shared.updateMobEspControl then Shared.updateMobEspControl() end
+    Shared.queueSettingsSave()
+end
+
+if mobFolder then
+    connections[#connections + 1] = mobFolder.ChildAdded:Connect(function(mob)
+        task.delay(0.2, function()
+            if not Shared.unloaded and Shared.mobEspEnabled then createMobEsp(mob) end
+        end)
+    end)
+    connections[#connections + 1] = mobFolder.ChildRemoved:Connect(removeMobEsp)
+end
+
+-- ============================================
+-- TRACERS
+-- ============================================
+local tracerLines = {}
+local tracerRenderConn = nil
+
+function Shared.removeTracers()
+    for _, line in ipairs(tracerLines) do
+        if line then pcall(function() line:Remove() end) end
+    end
+    tracerLines = {}
+end
+
+local function ensureTracerLoop()
+    if tracerRenderConn then return end
+    tracerRenderConn = RunService.RenderStepped:Connect(function()
+        if Shared.unloaded or not Shared.tracersEnabled then
+            for _, line in ipairs(tracerLines) do
+                if line then line.Visible = false end
+            end
+            return
+        end
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local origin = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y)
+        local list = Shared.lastCandidates or {}
+        local count = 0
+        for i = 1, #list do
+            local c = list[i]
+            if c.ore then
+                local kind = c.ore.kind
+                if kind ~= "chest" and kind ~= "spawner" and kind ~= "lava" then
+                    count += 1
+                    if count > 40 then break end
+                    local line = tracerLines[count]
+                    if not line then
+                        line = Drawing.new("Line")
+                        line.Thickness = 1
+                        line.Transparency = 0.8
+                        tracerLines[count] = line
+                    end
+                    local style = Shared.oreStyles[kind]
+                    line.Color = style and style.color or Color3.new(1, 1, 1)
+                    local screenPos, onScreen = cam:WorldToViewportPoint(c.ore.position)
+                    if onScreen then
+                        line.From = origin
+                        line.To = Vector2.new(screenPos.X, screenPos.Y)
+                        line.Visible = true
+                    else
+                        line.Visible = false
+                    end
+                end
+            end
+        end
+        for i = count + 1, #tracerLines do
+            if tracerLines[i] then tracerLines[i].Visible = false end
+        end
+    end)
+    table.insert(Shared.cleanups, function()
+        if tracerRenderConn then
+            pcall(function() tracerRenderConn:Disconnect() end)
+            tracerRenderConn = nil
+        end
+    end)
+end
+
+function Shared.refreshTracers(candidates)
+    if not Shared.tracersEnabled then
+        Shared.removeTracers()
+        return
+    end
+    ensureTracerLoop()
+end
+
+function Shared.setTracers(enabled)
+    Shared.tracersEnabled = not not enabled
+    if Shared.tracersEnabled then
+        print("OPENCRAFT_TRACERS: ON")
+        ensureTracerLoop()
+        if Shared.xrayEnabled and Shared.refreshXRay then Shared.refreshXRay() end
+    else
+        Shared.removeTracers()
+        print("OPENCRAFT_TRACERS: OFF")
+    end
+    if Shared.updateTracersControl then Shared.updateTracersControl() end
+    Shared.queueSettingsSave()
+end
+
+-- ============================================
+-- STORAGE ESP (procura chest_base/lid/lock no OpenCraftWorld)
+-- ============================================
+local storageHighlights = {}
+local storageFolder = Instance.new("Folder")
+storageFolder.Name = "__OpenCraftStorageESP"
+storageFolder.Parent = workspace
+
+function Shared.removeStorageEsp()
+    for _, h in ipairs(storageHighlights) do
+        if h then pcall(function() h:Destroy() end) end
+    end
+    storageHighlights = {}
+end
+
+local function findChestModels()
+    local list = {}
+    local w = Shared.world
+    if not w then return list end
+    local seen = {}
+    for _, obj in ipairs(w:GetDescendants()) do
+        if obj:IsA("BasePart") and (obj.Name == "chest_base" or obj.Name == "chest_lid" or obj.Name == "chest_lock") then
+            local model = obj.Parent
+            if model and model:IsA("Model") and not seen[model] then
+                seen[model] = true
+                list[#list + 1] = model
+            end
+        end
+    end
+    return list
+end
+
+local function highlightChest(model)
+    local holder = Instance.new("Folder")
+    holder.Parent = storageFolder
+
+    local hl = Instance.new("Highlight")
+    hl.Adornee = model
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillColor = Color3.fromRGB(214, 160, 72)
+    hl.FillTransparency = 0.6
+    hl.OutlineColor = Color3.fromRGB(255, 220, 120)
+    hl.OutlineTransparency = 0
+    hl.Parent = holder
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Adornee = model
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.Size = UDim2.fromOffset(120, 22)
+    billboard.Parent = holder
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.Code
+    label.Text = "CHEST"
+    label.TextColor3 = Color3.fromRGB(255, 230, 150)
+    label.TextSize = 12
+    label.Parent = billboard
+
+    storageHighlights[#storageHighlights + 1] = holder
+end
+
+function Shared.refreshStorageEsp()
+    if not Shared.storageEspEnabled then
+        Shared.removeStorageEsp()
+        return
+    end
+    Shared.removeStorageEsp()
+    local origin = Shared.getRootPosition()
+    if not origin then return end
+    local chests = findChestModels()
+    local shown = 0
+    for _, model in ipairs(chests) do
+        if shown >= 40 then break end
+        local p = model:GetPivot().Position
+        if (p - origin).Magnitude <= (Shared.xrayRadius or 150) then
+            highlightChest(model)
+            shown += 1
+        end
+    end
+end
+
+function Shared.setStorageEsp(enabled)
+    Shared.storageEspEnabled = not not enabled
+    if Shared.storageEspEnabled then
+        print("OPENCRAFT_STORAGE_ESP: ON")
+        Shared.refreshStorageEsp()
+    else
+        Shared.removeStorageEsp()
+        print("OPENCRAFT_STORAGE_ESP: OFF")
+    end
+    if Shared.updateStorageEspControl then Shared.updateStorageEspControl() end
+    Shared.queueSettingsSave()
+end
+
+-- ============================================
+-- SPAWNER ESP (modelos/partes no OpenCraftWorld)
+-- ============================================
+local spawnerHighlights = {}
+local spawnerFolder = Instance.new("Folder")
+spawnerFolder.Name = "__OpenCraftSpawnerESP"
+spawnerFolder.Parent = workspace
+
+function Shared.removeSpawnerEsp()
+    for _, h in ipairs(spawnerHighlights) do
+        if h then pcall(function() h:Destroy() end) end
+    end
+    spawnerHighlights = {}
+end
+
+local function findSpawnerModels()
+    local list = {}
+    local w = Shared.world
+    if not w then return list end
+    local seen = {}
+    for _, obj in ipairs(w:GetDescendants()) do
+        if obj:IsA("BasePart") and (obj.Name == "spawner" or obj.Name == "trial_spawner" or string.find(string.lower(obj.Name), "spawner", 1, true)) then
+            local model = obj.Parent
+            if model and model:IsA("Model") and not seen[model] then
+                seen[model] = true
+                list[#list + 1] = model
+            end
+        end
+    end
+    return list
+end
+
+local function highlightSpawner(model)
+    local holder = Instance.new("Folder")
+    holder.Parent = spawnerFolder
+
+    local hl = Instance.new("Highlight")
+    hl.Adornee = model
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillColor = Color3.fromRGB(170, 110, 230)
+    hl.FillTransparency = 0.6
+    hl.OutlineColor = Color3.fromRGB(220, 180, 255)
+    hl.OutlineTransparency = 0
+    hl.Parent = holder
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Adornee = model
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.Size = UDim2.fromOffset(150, 22)
+    billboard.Parent = holder
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.Code
+    label.Text = "SPAWNER"
+    label.TextColor3 = Color3.fromRGB(220, 180, 255)
+    label.TextSize = 12
+    label.Parent = billboard
+
+    spawnerHighlights[#spawnerHighlights + 1] = holder
+end
+
+function Shared.refreshSpawnerEsp()
+    if not Shared.spawnerEspEnabled then
+        Shared.removeSpawnerEsp()
+        return
+    end
+    Shared.removeSpawnerEsp()
+    local origin = Shared.getRootPosition()
+    if not origin then return end
+    local spawners = findSpawnerModels()
+    local shown = 0
+    for _, model in ipairs(spawners) do
+        if shown >= 30 then break end
+        local p = model:GetPivot().Position
+        if (p - origin).Magnitude <= (Shared.xrayRadius or 150) then
+            highlightSpawner(model)
+            shown += 1
+        end
+    end
+end
+
+function Shared.setSpawnerEsp(enabled)
+    Shared.spawnerEspEnabled = not not enabled
+    if Shared.spawnerEspEnabled then
+        print("OPENCRAFT_SPAWNER_ESP: ON")
+        Shared.refreshSpawnerEsp()
+    else
+        Shared.removeSpawnerEsp()
+        print("OPENCRAFT_SPAWNER_ESP: OFF")
+    end
+    if Shared.updateSpawnerEspControl then Shared.updateSpawnerEspControl() end
+    Shared.queueSettingsSave()
+end
+
+-- ============================================
+-- LOOPS DE ATUALIZAÇÃO
+-- ============================================
+local playerEspTimer = 0
+local mobEspTimer = 0
+local storageTimer = 0
+local spawnerTimer = 0
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    if Shared.unloaded then return end
+
+    if Shared.playerEspEnabled then
+        playerEspTimer += dt
+        if playerEspTimer >= 0.2 then
+            playerEspTimer = 0
+            local origin = Shared.getRootPosition()
+            local now = os.clock()
+            for target, visual in pairs(playerEspVisuals) do
+                if not target.Parent or not visual.character.Parent then
+                    removePlayerEsp(target)
+                elseif not visual.root.Parent then
+                    removePlayerEsp(target)
+                    if target.Character then queuePlayerEsp(target, target.Character) end
+                else
+                    if visual.proxy then
+                        local liveRoot = visual.character:FindFirstChild("HumanoidRootPart")
+                            or visual.character:FindFirstChildWhichIsA("BasePart", true)
+                        if liveRoot then
+                            visual.billboard.Adornee = visual.character:FindFirstChild("Head") or liveRoot
+                            visual.root = liveRoot
+                            visual.proxy:Destroy()
+                            visual.proxy = nil
+                        else
+                            visual.proxy.CFrame = visual.character:GetPivot()
+                        end
+                    end
+                    if now - visual.lastStreamRequest >= 1 then
+                        visual.lastStreamRequest = now
+                        local requestPosition = visual.root.Position
+                        task.spawn(function()
+                            if not Shared.unloaded and Shared.playerEspEnabled then
+                                pcall(function() player:RequestStreamAroundAsync(requestPosition, 1) end)
+                            end
+                        end)
+                    end
+                    if origin then
+                        local distance = (visual.root.Position - origin).Magnitude
+                        if target.DisplayName ~= target.Name then
+                            visual.label.Text = string.format("%s [@%s] | %.0f studs", target.DisplayName, target.Name, distance)
+                        else
+                            visual.label.Text = string.format("%s | %.0f studs", target.Name, distance)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if Shared.mobEspEnabled then
+        mobEspTimer += dt
+        if mobEspTimer >= 0.2 then
+            mobEspTimer = 0
+            updateMobEsp()
+        end
+    end
+
+    if Shared.storageEspEnabled then
+        storageTimer += dt
+        if storageTimer >= 1 then
+            storageTimer = 0
+            Shared.refreshStorageEsp()
+        end
+    end
+
+    if Shared.spawnerEspEnabled then
+        spawnerTimer += dt
+        if spawnerTimer >= 1 then
+            spawnerTimer = 0
+            Shared.refreshSpawnerEsp()
+        end
+    end
+end)
+
+table.insert(Shared.cleanups, function()
+    if playerEspFolder then pcall(function() playerEspFolder:Destroy() end) end
+    if mobEspFolder then pcall(function() mobEspFolder:Destroy() end) end
+    if storageFolder then pcall(function() storageFolder:Destroy() end) end
+    if spawnerFolder then pcall(function() spawnerFolder:Destroy() end) end
+    Shared.removeTracers()
+    Shared.removeStorageEsp()
+    Shared.removeSpawnerEsp()
+end)
+
+print("OPENCRAFT_3_ESP: LOADED (3/6)")
